@@ -2,7 +2,7 @@ import { decryptAttachment, decryptMessage, encryptAttachment, encryptMessage, n
 import { decodeSignal } from "./signal";
 import { decodeIdentityCode, identityFingerprint, newAuthNonce, sessionSas } from "./identity";
 import { ManualPeerLink, type PeerConnectionStatus } from "./transport";
-import { ackRead, ackReplica, cancelOutbox, createRoom, deleteLocalMessage, deleteLocalRoomHistory, getAttachment, getEnvelope, getPeer, getRoom, isLocallyDeleted, listOutbox, listPeers, listRoomEnvelopes, listRooms, markPeerSeen, markRoomRead, revokePeerTrust, saveAttachment, savePeer, saveRoom, saveVault, setOutboxRetry, setRoomPinned, storeIncoming, storeOutgoing, verifyPeer, type RoomRecord, type StoredEnvelope } from "./storage";
+import { ackRead, ackReplica, beginAttachmentTransfer, cancelOutbox, createRoom, deleteAttachmentTransfer, deleteLocalMessage, deleteLocalRoomHistory, getAttachment, getEnvelope, getPeer, getRoom, isLocallyDeleted, listOutbox, listPeers, listRoomEnvelopes, listRooms, markPeerSeen, markRoomRead, revokePeerTrust, saveAttachment, saveAttachmentTransferPart, savePeer, saveRoom, saveVault, setOutboxRetry, setRoomPinned, storeIncoming, storeOutgoing, verifyPeer, type RoomRecord, type StoredEnvelope } from "./storage";
 
 type RelayPayload =
   | { type: "envelope"; envelope: SignedEnvelope; ttl: number }
@@ -869,9 +869,15 @@ export class P2PEngine {
       if (!plain.attachmentId || frame.attachmentId !== plain.attachmentId || frame.sha256 !== plain.attachmentSha256 ||
           !Number.isSafeInteger(frame.total) || frame.total < 40 || frame.total > 2 * 1024 * 1024 + 40 ||
           frame.chunks !== Math.ceil(frame.total / (12 * 1024))) throw new Error("附件元数据与签名消息不符");
-      if (!(await getAttachment(frame.attachmentId))) this.incomingAttachments.set(frame.attachmentId, {
-        messageId: record.messageId, roomId: room.roomId, sha256: frame.sha256, total: frame.total, chunks: frame.chunks, parts: new Map(),
-      });
+      if (!(await getAttachment(frame.attachmentId))) {
+        const persisted = await beginAttachmentTransfer({ attachmentId: frame.attachmentId, messageId: record.messageId, roomId: room.roomId,
+          sha256: frame.sha256, total: frame.total, chunks: frame.chunks });
+        const parts = new Map<number, Uint8Array>();
+        persisted.parts.forEach((part, index) => { if (part) parts.set(index, new Uint8Array(part)); });
+        this.incomingAttachments.set(frame.attachmentId, {
+          messageId: record.messageId, roomId: room.roomId, sha256: frame.sha256, total: frame.total, chunks: frame.chunks, parts,
+        });
+      }
       return;
     }
     if (raw.type === "attachment-chunk") {
@@ -886,8 +892,8 @@ export class P2PEngine {
       const previous = transfer.parts.get(frame.index);
       if (previous && base64(previous) !== frame.data) throw new Error("重复附件分片内容冲突");
       transfer.parts.set(frame.index, bytes);
+      await saveAttachmentTransferPart(frame.attachmentId, frame.index, bytes);
       if (transfer.parts.size === transfer.chunks) {
-        this.incomingAttachments.delete(frame.attachmentId);
         const encrypted = new Uint8Array(transfer.total);
         let offset = 0;
         for (let index = 0; index < transfer.chunks; index++) { const part = transfer.parts.get(index)!; encrypted.set(part, offset); offset += part.length; }
@@ -897,6 +903,8 @@ export class P2PEngine {
         await decryptAttachment(this.session, transfer.roomId, record.envelope.header.epoch, frame.attachmentId, encrypted, transfer.sha256);
         await saveAttachment({ attachmentId: frame.attachmentId, roomId: transfer.roomId, messageId: transfer.messageId,
           encryptedBytes: encrypted.buffer as ArrayBuffer, sha256: transfer.sha256, totalBytes: transfer.total, storedAt: Date.now() });
+        this.incomingAttachments.delete(frame.attachmentId);
+        await deleteAttachmentTransfer(frame.attachmentId);
         this.onChange();
         await this.broadcast(room, { type: "attachment-ready", messageId: transfer.messageId }, from.deviceId);
       }

@@ -25,8 +25,8 @@ async function connect(left, right) {
   const offer = await left.evaluate(() => window.__relayEngine.offer());
   const answer = await right.evaluate((code) => window.__relayEngine.answer(code), offer);
   await left.evaluate((code) => window.__relayEngine.finish(code), answer);
-  await Promise.all([left.waitForFunction(() => [...window.__relayEngine.links.keys()].some((peer) => window.__relayEngine.authFor(peer)?.proofVerified)), right.waitForFunction(() => [...window.__relayEngine.links.keys()].some((peer) => window.__relayEngine.authFor(peer)?.proofVerified))]);
   const [leftId, rightId] = await Promise.all([id(left), id(right)]);
+  await Promise.all([left.waitForFunction((peer) => window.__relayEngine.authFor(peer)?.proofVerified, rightId), right.waitForFunction((peer) => window.__relayEngine.authFor(peer)?.proofVerified, leftId)]);
   await Promise.all([left.evaluate((peer) => window.__relayEngine.trustPeer(peer), rightId), right.evaluate((peer) => window.__relayEngine.trustPeer(peer), leftId)]);
 }
 

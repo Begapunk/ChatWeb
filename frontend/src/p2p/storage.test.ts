@@ -1,7 +1,7 @@
 import "fake-indexeddb/auto";
 import { expect, it } from "vitest";
 import { createVault, encryptMessage, newHeader } from "./crypto";
-import { ackReplica, createRoom, deleteLocalMessage, getEnvelope, getPeer, getRoom, listOutbox, listRoomEnvelopes, loadVault, savePeer, saveRoomDraft, saveVault, setRoomPinned, storeIncoming, storeOutgoing, verifyPeer } from "./storage";
+import { ackReplica, beginAttachmentTransfer, createRoom, deleteLocalMessage, getEnvelope, getPeer, getRoom, listOutbox, listRoomEnvelopes, loadVault, saveAttachmentTransferPart, savePeer, saveRoomDraft, saveVault, setRoomPinned, storeIncoming, storeOutgoing, verifyPeer } from "./storage";
 
 it("stores signed ciphertext, prevents duplicate sequences, and tracks replica acknowledgements", async () => {
   const alice = await createVault("Alice", "correct horse battery staple");
@@ -25,6 +25,10 @@ it("stores signed ciphertext, prevents duplicate sequences, and tracks replica a
   await setRoomPinned(roomId, true);
   expect((await getRoom(roomId))?.draft).toBe("离线草稿");
   expect((await getRoom(roomId))?.pinnedAt).toBeTypeOf("number");
+  const transfer = await beginAttachmentTransfer({ attachmentId: crypto.randomUUID(), messageId: "attachment-message", roomId,
+    sha256: "a".repeat(64), total: 3, chunks: 2 });
+  const resumed = await saveAttachmentTransferPart(transfer.attachmentId, 0, new Uint8Array([1, 2]));
+  expect(new Uint8Array(resumed.parts[0]!)).toEqual(new Uint8Array([1, 2]));
 
   const header = newHeader({ roomId, senderDeviceId: alice.record.publicIdentity.deviceId, senderSequence: 1, lamportTimestamp: 1, epoch: 1 });
   const envelope = encryptMessage(alice.session, header, { kind: "text", body: "not in database plaintext" });

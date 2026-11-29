@@ -2,7 +2,7 @@ import { openDB, type DBSchema, type IDBPDatabase } from "idb";
 import { verifyEnvelope, verifyPublicIdentity, type PublicIdentity, type SignedEnvelope, type VaultRecord } from "./crypto";
 
 const DATABASE_NAME = "aether-p2p-v1";
-const DATABASE_VERSION = 1;
+const DATABASE_VERSION = 2;
 
 export interface RoomRecord {
   roomId: string;
@@ -59,6 +59,17 @@ export interface AttachmentRecord {
   storedAt: number;
 }
 
+export interface AttachmentTransferRecord {
+  attachmentId: string;
+  messageId: string;
+  roomId: string;
+  sha256: string;
+  total: number;
+  chunks: number;
+  parts: Array<ArrayBuffer | null>;
+  updatedAt: number;
+}
+
 interface AetherDatabase extends DBSchema {
   vault: { key: string; value: VaultRecord };
   rooms: { key: string; value: RoomRecord; indexes: { "by-updated": number } };
@@ -73,6 +84,7 @@ interface AetherDatabase extends DBSchema {
   };
   outbox: { key: string; value: OutboxItem; indexes: { "by-next-attempt": number } };
   attachments: { key: string; value: AttachmentRecord };
+  attachmentTransfers: { key: string; value: AttachmentTransferRecord };
   settings: { key: string; value: { key: string; value: unknown } };
 }
 
@@ -81,16 +93,19 @@ let databasePromise: Promise<IDBPDatabase<AetherDatabase>> | null = null;
 export function database(): Promise<IDBPDatabase<AetherDatabase>> {
   if (!databasePromise) {
     databasePromise = openDB<AetherDatabase>(DATABASE_NAME, DATABASE_VERSION, {
-      upgrade(db) {
-        db.createObjectStore("vault");
-        db.createObjectStore("rooms", { keyPath: "roomId" }).createIndex("by-updated", "updatedAt");
-        db.createObjectStore("peers", { keyPath: "deviceId" });
-        const envelopes = db.createObjectStore("envelopes", { keyPath: "messageId" });
-        envelopes.createIndex("by-room-lamport", ["roomId", "lamportTimestamp"]);
-        envelopes.createIndex("by-sender-sequence", ["senderDeviceId", "senderSequence"], { unique: true });
-        db.createObjectStore("outbox", { keyPath: "messageId" }).createIndex("by-next-attempt", "nextAttemptAt");
-        db.createObjectStore("attachments", { keyPath: "attachmentId" });
-        db.createObjectStore("settings", { keyPath: "key" });
+      upgrade(db, oldVersion) {
+        if (oldVersion < 1) {
+          db.createObjectStore("vault");
+          db.createObjectStore("rooms", { keyPath: "roomId" }).createIndex("by-updated", "updatedAt");
+          db.createObjectStore("peers", { keyPath: "deviceId" });
+          const envelopes = db.createObjectStore("envelopes", { keyPath: "messageId" });
+          envelopes.createIndex("by-room-lamport", ["roomId", "lamportTimestamp"]);
+          envelopes.createIndex("by-sender-sequence", ["senderDeviceId", "senderSequence"], { unique: true });
+          db.createObjectStore("outbox", { keyPath: "messageId" }).createIndex("by-next-attempt", "nextAttemptAt");
+          db.createObjectStore("attachments", { keyPath: "attachmentId" });
+          db.createObjectStore("settings", { keyPath: "key" });
+        }
+        if (oldVersion < 2) db.createObjectStore("attachmentTransfers", { keyPath: "attachmentId" });
       },
       blocked() {
         throw new Error("另一个 Aether 标签页仍在使用旧数据库，请关闭后重试");
@@ -398,6 +413,31 @@ export async function saveAttachment(record: AttachmentRecord): Promise<void> {
 
 export async function getAttachment(attachmentId: string): Promise<AttachmentRecord | undefined> {
   return (await database()).get("attachments", attachmentId);
+}
+
+export async function beginAttachmentTransfer(record: Omit<AttachmentTransferRecord, "parts" | "updatedAt">): Promise<AttachmentTransferRecord> {
+  const db = await database();
+  const existing = await db.get("attachmentTransfers", record.attachmentId);
+  if (existing) {
+    if (existing.messageId !== record.messageId || existing.sha256 !== record.sha256 || existing.total !== record.total || existing.chunks !== record.chunks) {
+      throw new Error("附件恢复信息与新传输冲突");
+    }
+    return existing;
+  }
+  const next: AttachmentTransferRecord = { ...record, parts: Array.from({ length: record.chunks }, () => null), updatedAt: Date.now() };
+  await db.put("attachmentTransfers", next); return next;
+}
+
+export async function saveAttachmentTransferPart(attachmentId: string, index: number, bytes: Uint8Array): Promise<AttachmentTransferRecord> {
+  const db = await database(); const record = await db.get("attachmentTransfers", attachmentId);
+  if (!record || index < 0 || index >= record.chunks) throw new Error("附件传输分片索引无效");
+  const existing = record.parts[index];
+  if (existing && !bytes.every((value, offset) => new Uint8Array(existing)[offset] === value)) throw new Error("重复附件分片内容冲突");
+  record.parts[index] = bytes.slice().buffer as ArrayBuffer; record.updatedAt = Date.now(); await db.put("attachmentTransfers", record); return record;
+}
+
+export async function deleteAttachmentTransfer(attachmentId: string): Promise<void> {
+  await (await database()).delete("attachmentTransfers", attachmentId);
 }
 
 export async function saveSetting(key: string, value: unknown): Promise<void> {
