@@ -12,7 +12,7 @@ const ui = useUiStore();
 const chat = useChatStore();
 
 // 登录页与聊天页自带完整画面：不显示全局顶栏与底部导航。
-const hideChrome = computed<boolean>(() => route.name === "login" || route.name === "chat");
+const hideChrome = computed<boolean>(() => route.name === "login" || route.name === "chat" || route.name === "p2p");
 const isChat = computed<boolean>(() => route.name === "chat");
 const isP2P = computed<boolean>(() => route.name === "p2p");
 const activeTab = computed<string>(() => {
@@ -48,7 +48,7 @@ function goTab(name: "conversations" | "search" | "settings"): void {
       </div>
     </header>
 
-    <main class="main" :class="{ 'main--full': isChat }">
+    <main class="main" :class="{ 'main--full': isChat || isP2P }">
       <RouterView v-slot="{ Component }">
         <KeepAlive include="P2PView"><component :is="Component" /></KeepAlive>
       </RouterView>

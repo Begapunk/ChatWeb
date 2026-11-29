@@ -20,6 +20,22 @@ export interface PeerLinkHandlers {
   onRemoteAudio?: (stream: MediaStream) => void;
 }
 
+/** Business code depends on this boundary, not on RTCPeerConnection directly. */
+export interface PeerTransport {
+  readonly status: PeerConnectionStatus;
+  readonly remoteIdentity: PublicIdentity | null;
+  readonly ready: boolean;
+  send(frame: unknown): Promise<void>;
+  selectedCandidatePair(): Promise<CandidatePairReport | null>;
+  close(): void;
+}
+
+/** Reserved extension point. Bluetooth is intentionally unavailable in Aether 2.0. */
+export interface TransportFactory {
+  readonly kind: "webrtc" | "bluetooth";
+  create(): PeerTransport;
+}
+
 function validateStunUrls(urls: string[]): RTCIceServer[] {
   if (urls.length > 8) throw new Error("最多配置 8 个 STUN 地址");
   return urls.map((raw) => {
@@ -55,7 +71,7 @@ function gatheredDescription(connection: RTCPeerConnection, expected: "offer" | 
   });
 }
 
-export class ManualPeerLink {
+export class WebRTCTransport implements PeerTransport {
   readonly connection: RTCPeerConnection;
   private channel: RTCDataChannel | null = null;
   private remote: PublicIdentity | null = null;
@@ -65,6 +81,8 @@ export class ManualPeerLink {
   private frameQueue: Promise<void> = Promise.resolve();
   private callStream: MediaStream | null = null;
   private callSenders: RTCRtpSender[] = [];
+  private heartbeatTimer = 0;
+  private lastPongAt = 0;
   private readonly handlers: PeerLinkHandlers;
 
   constructor(private readonly session: VaultSession, stunUrls: string[], handlers: PeerLinkHandlers = {}) {
@@ -83,7 +101,7 @@ export class ManualPeerLink {
   get expectedPairingId(): string | undefined { return this.pendingOffer?.pairingId; }
   get expectedRemoteDeviceId(): string | undefined { return this.pendingOffer?.expectedPeerId; }
   get sessionTranscript(): string | null { return this.transcript; }
-  get ready(): boolean { return this.channel?.readyState === "open" && this.connection.connectionState === "connected"; }
+  get ready(): boolean { return this.statusValue === "connected" && this.channel?.readyState === "open" && this.connection.connectionState === "connected"; }
 
   private setStatus(next: PeerConnectionStatus): void {
     if (next === this.statusValue) return;
@@ -108,8 +126,8 @@ export class ManualPeerLink {
     this.channel = channel;
     channel.binaryType = "arraybuffer";
     channel.bufferedAmountLowThreshold = 128 * 1024;
-    channel.onopen = () => this.updateStatus();
-    channel.onclose = () => this.setStatus("disconnected");
+    channel.onopen = () => { this.lastPongAt = Date.now(); this.startHeartbeat(); this.updateStatus(); };
+    channel.onclose = () => { this.stopHeartbeat(); this.setStatus("disconnected"); };
     channel.onerror = () => this.handlers.onError?.("DataChannel 传输错误");
     channel.onmessage = (event) => {
       if (typeof event.data !== "string" || event.data.length > 256 * 1024 || !this.remote) {
@@ -118,6 +136,7 @@ export class ManualPeerLink {
       }
       try {
         const frame: unknown = JSON.parse(event.data);
+        if (this.handleTransportControl(frame)) return;
         const remote = this.remote;
         this.frameQueue = this.frameQueue.then(async () => {
           await this.handlers.onFrame?.(frame, remote);
@@ -130,10 +149,33 @@ export class ManualPeerLink {
     };
   }
 
+  private handleTransportControl(frame: unknown): boolean {
+    if (!frame || typeof frame !== "object") return false;
+    const control = frame as { __aetherTransport?: string; sentAt?: number };
+    if (control.__aetherTransport === "ping") {
+      if (this.channel?.readyState === "open") this.channel.send(JSON.stringify({ __aetherTransport: "pong", sentAt: control.sentAt }));
+      return true;
+    }
+    if (control.__aetherTransport === "pong") { this.lastPongAt = Date.now(); this.updateStatus(); return true; }
+    return false;
+  }
+
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    this.heartbeatTimer = window.setInterval(() => {
+      const channel = this.channel;
+      if (!channel || channel.readyState !== "open") { this.setStatus("disconnected"); return; }
+      if (Date.now() - this.lastPongAt > 45_000) { this.setStatus("disconnected"); return; }
+      channel.send(JSON.stringify({ __aetherTransport: "ping", sentAt: Date.now() }));
+    }, 15_000);
+  }
+
+  private stopHeartbeat(): void { window.clearInterval(this.heartbeatTimer); this.heartbeatTimer = 0; }
+
   async createOffer(roomId?: string, restart = false, expectedPeerId?: string): Promise<{ code: string; signal: SignedSignal }> {
     if (restart && !this.remote) throw new Error("没有可重连的设备");
-    if (!restart && this.channel) throw new Error("当前连接已发起配对");
-    if (!this.channel) this.attachChannel(this.connection.createDataChannel("aether-p2p-v1", { ordered: true }));
+    if (!restart && this.channel && this.channel.readyState !== "closed") throw new Error("当前连接已发起配对");
+    if (!this.channel || this.channel.readyState === "closed") { this.channel = null; this.attachChannel(this.connection.createDataChannel("aether-p2p-v1", { ordered: true })); }
     this.setStatus(restart ? "reconnecting" : "connecting");
     const pairingId = crypto.randomUUID();
     const offer = await this.connection.createOffer({ iceRestart: restart });
@@ -268,9 +310,13 @@ export class ManualPeerLink {
   }
 
   close(): void {
+    this.stopHeartbeat();
     this.endCall();
     this.channel?.close();
     this.connection.close();
     this.setStatus("disconnected");
   }
 }
+
+/** Compatibility alias for the v1 engine while call sites migrate to the transport boundary. */
+export { WebRTCTransport as ManualPeerLink };

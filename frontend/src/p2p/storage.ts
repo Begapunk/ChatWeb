@@ -15,6 +15,8 @@ export interface RoomRecord {
   lastReadLamport: number;
   removedAt?: number;
   kind?: "group" | "direct";
+  pinnedAt?: number | null;
+  draft?: string;
 }
 
 export interface PeerRecord {
@@ -191,7 +193,7 @@ export async function saveRoom(record: RoomRecord, myDeviceId: string): Promise<
 
 export async function listRooms(): Promise<RoomRecord[]> {
   const rooms = await (await database()).getAllFromIndex("rooms", "by-updated");
-  return rooms.reverse();
+  return rooms.sort((a, b) => (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0) || b.updatedAt - a.updatedAt);
 }
 
 export async function setRoomRead(roomId: string, lamport: number): Promise<void> {
@@ -200,6 +202,20 @@ export async function setRoomRead(roomId: string, lamport: number): Promise<void
   if (!room) throw new Error("未知房间");
   room.lastReadLamport = Math.max(room.lastReadLamport, lamport);
   await db.put("rooms", room);
+}
+
+export async function setRoomPinned(roomId: string, pinned: boolean): Promise<void> {
+  const db = await database();
+  const room = await db.get("rooms", roomId);
+  if (!room) throw new Error("会话不存在");
+  await db.put("rooms", { ...room, pinnedAt: pinned ? Date.now() : null });
+}
+
+export async function saveRoomDraft(roomId: string, draft: string): Promise<void> {
+  const db = await database();
+  const room = await db.get("rooms", roomId);
+  if (!room) return;
+  await db.put("rooms", { ...room, draft: draft.slice(0, 10_000) });
 }
 
 function validateEnvelopeForRoom(envelope: SignedEnvelope, room: RoomRecord): void {

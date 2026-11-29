@@ -1,7 +1,7 @@
 import "fake-indexeddb/auto";
 import { expect, it } from "vitest";
 import { createVault, encryptMessage, newHeader } from "./crypto";
-import { ackReplica, createRoom, deleteLocalMessage, getEnvelope, getPeer, listOutbox, listRoomEnvelopes, loadVault, savePeer, saveVault, storeIncoming, storeOutgoing, verifyPeer } from "./storage";
+import { ackReplica, createRoom, deleteLocalMessage, getEnvelope, getPeer, getRoom, listOutbox, listRoomEnvelopes, loadVault, savePeer, saveRoomDraft, saveVault, setRoomPinned, storeIncoming, storeOutgoing, verifyPeer } from "./storage";
 
 it("stores signed ciphertext, prevents duplicate sequences, and tracks replica acknowledgements", async () => {
   const alice = await createVault("Alice", "correct horse battery staple");
@@ -21,6 +21,10 @@ it("stores signed ciphertext, prevents duplicate sequences, and tracks replica a
     members: [alice.record.publicIdentity, bob.record.publicIdentity], currentEpoch: 1,
     createdAt: Date.now(), updatedAt: Date.now(), lastReadLamport: 0,
   }, alice.record.publicIdentity.deviceId);
+  await saveRoomDraft(roomId, "离线草稿");
+  await setRoomPinned(roomId, true);
+  expect((await getRoom(roomId))?.draft).toBe("离线草稿");
+  expect((await getRoom(roomId))?.pinnedAt).toBeTypeOf("number");
 
   const header = newHeader({ roomId, senderDeviceId: alice.record.publicIdentity.deviceId, senderSequence: 1, lamportTimestamp: 1, epoch: 1 });
   const envelope = encryptMessage(alice.session, header, { kind: "text", body: "not in database plaintext" });
