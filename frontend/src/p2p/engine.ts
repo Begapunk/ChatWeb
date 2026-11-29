@@ -228,6 +228,10 @@ export class P2PEngine {
   authFor(deviceId: string): AuthState | undefined { return this.authStates.get(deviceId); }
   historyFor(deviceId: string): LinkHistory | undefined { return this.linkHistory.get(deviceId); }
   callFor(deviceId: string): CallState | undefined { return this.calls.get(deviceId); }
+  transferProgress(messageId: string): number | null {
+    const transfer = [...this.incomingAttachments.values()].find((item) => item.messageId === messageId);
+    return transfer ? Math.round(transfer.parts.size / transfer.chunks * 100) : null;
+  }
 
   private async directRoomFor(deviceId: string, roomId: string): Promise<RoomRecord> {
     const room = await getRoom(roomId);
@@ -893,6 +897,7 @@ export class P2PEngine {
       if (previous && base64(previous) !== frame.data) throw new Error("重复附件分片内容冲突");
       transfer.parts.set(frame.index, bytes);
       await saveAttachmentTransferPart(frame.attachmentId, frame.index, bytes);
+      this.onChange();
       if (transfer.parts.size === transfer.chunks) {
         const encrypted = new Uint8Array(transfer.total);
         let offset = 0;

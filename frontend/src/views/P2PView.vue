@@ -5,14 +5,17 @@ import { createVault, unlockVault, type VaultRecord } from "../p2p/crypto";
 import { identityCode, identityFingerprint } from "../p2p/identity";
 import { P2PEngine, type VisibleMessage } from "../p2p/engine";
 import { setActiveEngine } from "../p2p/active";
-import { getSetting, listPeers, loadVault, saveRoomDraft, saveSetting, saveVault, setPeerAlias, type PeerRecord, type RoomRecord } from "../p2p/storage";
+import { exportPortableData, getSetting, importPortableData, listPeers, loadVault, saveRoomDraft, saveSetting, saveVault, setPeerAlias, type PeerRecord, type RoomRecord } from "../p2p/storage";
 import { compactSignalCode, decodeCompactSignalCode, decodeSignal, reassembleSignalParts, splitSignalCode } from "../p2p/signal";
 import { createEncryptedBackup, openEncryptedBackup } from "../p2p/backup";
+import { useUiStore } from "../stores/ui";
 
 const vault = ref<VaultRecord | null>(null);
+const ui = useUiStore();
 const engine = shallowRef<P2PEngine | null>(null);
 const deviceName = ref("");
 const passphrase = ref("");
+const managedUnlock = ref(false);
 const avatar = ref("✦");
 const avatars = ["✦", "🌿", "🌙", "🐋", "🦊", "🐈"];
 const roomName = ref("四人聊天室");
@@ -105,7 +108,7 @@ async function refresh(): Promise<void> {
   if (!activeRoomId.value && rooms.value.length) activeRoomId.value = rooms.value[0].roomId;
   if (activeRoomId.value) {
     visibleMessages.value = await engine.value.messages(activeRoomId.value);
-    if (tab.value === "messages") void engine.value.readRoom(activeRoomId.value).catch((reason: unknown) => { error.value = reason instanceof Error ? reason.message : String(reason); });
+    if (tab.value === "messages" && chatOpen.value) void engine.value.readRoom(activeRoomId.value).catch((reason: unknown) => { error.value = reason instanceof Error ? reason.message : String(reason); });
   }
   if (pairingTargetId.value) {
     const directRoom = rooms.value.find((room) => room.kind === "direct" && room.members.some((member) => member.deviceId === pairingTargetId.value));
@@ -156,14 +159,17 @@ function createDevice(): void { void run(async () => {
   const result = await createVault(deviceName.value.trim(), secret);
   await saveVault(result.record);
   await saveSetting("local-device-secret", secret);
+  managedUnlock.value = true;
   await saveSetting("profile-avatar", avatar.value);
   vault.value = result.record;
   activate(result.session);
 }); }
 
 function unlockDevice(): void { void run(async () => {
+  vault.value = (await loadVault()) ?? vault.value;
   if (!vault.value) throw new Error("没有本地设备");
-  activate(await unlockVault(vault.value, passphrase.value));
+  const secret = await getSetting<string>("local-device-secret");
+  activate(await unlockVault(vault.value, secret ?? passphrase.value));
 }); }
 
 function lockDevice(): void {
@@ -178,7 +184,10 @@ function lockDevice(): void {
 }
 
 function addRoom(): void { void run(async () => {
-  const room = await engine.value!.createRoom(roomName.value);
+  const chosen = window.prompt("群聊名称", roomName.value)?.trim();
+  if (!chosen) return;
+  roomName.value = chosen;
+  const room = await engine.value!.createRoom(chosen);
   activeRoomId.value = room.roomId;
   chatOpen.value = true; addMenuOpen.value = false;
 }); }
@@ -377,7 +386,7 @@ function exportBackup(): void { void run(async () => {
   const password = window.prompt("设置备份口令（至少 12 个字符）。恢复时必须使用同一口令：") ?? "";
   const local = await getSetting<string>("local-device-secret");
   if (!local) throw new Error("当前是旧版设备，请先完成数据迁移后再导出 Aether 2.0 备份");
-  const data = await createEncryptedBackup(engine.value.session.encryptedRecord(), local, password);
+  const data = await createEncryptedBackup(engine.value.session.encryptedRecord(), local, password, await exportPortableData());
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a"); link.href = url; link.download = "aether-encrypted-device-backup.json"; link.click();
@@ -386,13 +395,16 @@ function exportBackup(): void { void run(async () => {
 
 function importBackup(event: Event): void { void run(async () => {
   const file = (event.target as HTMLInputElement).files?.[0];
-  if (!file || file.size > 1_000_000) throw new Error("备份文件无效或过大");
+  if (!file || file.size > 200 * 1024 * 1024) throw new Error("备份文件无效或超过 200 MiB");
   const parsed = JSON.parse(await file.text()) as unknown;
   if ((parsed as { format?: string }).format === "aether-backup-v2") {
     const password = window.prompt("输入此备份的备份口令：") ?? "";
     const restored = await openEncryptedBackup(parsed, password);
     await unlockVault(restored.vault, restored.localSecret).then((session) => session.lock());
-    await saveVault(restored.vault); await saveSetting("local-device-secret", restored.localSecret); vault.value = restored.vault;
+    await saveVault(restored.vault); await saveSetting("local-device-secret", restored.localSecret);
+    if (restored.data) await importPortableData(restored.data, restored.vault.publicIdentity.deviceId);
+    vault.value = restored.vault;
+    managedUnlock.value = true;
     activate(await unlockVault(restored.vault, restored.localSecret)); notice.value = "备份已恢复"; return;
   }
   const record = parsed as VaultRecord;
@@ -458,7 +470,10 @@ onMounted(async () => {
     vault.value = (await loadVault()) ?? null;
     avatar.value = (await getSetting<string>("profile-avatar")) ?? avatar.value;
     stunText.value = (await getSetting<string>("stun-urls")) ?? stunText.value;
+    const lastHealthy = await getSetting<string[]>("stun-last-success");
+    if (lastHealthy?.length) stunText.value = [...new Set([...lastHealthy, ...urls()])].slice(0, 8).join("\n");
     const secret = await getSetting<string>("local-device-secret");
+    managedUnlock.value = Boolean(secret);
     if (vault.value && secret) activate(await unlockVault(vault.value, secret));
   } catch (reason) { error.value = reason instanceof Error ? reason.message : String(reason); }
 });
@@ -482,8 +497,8 @@ onBeforeUnmount(() => { document.removeEventListener("visibilitychange", refresh
       <template v-else>
         <p v-if="busy">正在安全地打开…</p>
         <template v-else>
-          <input v-model="passphrase" type="password" placeholder="旧版设备口令" autocomplete="current-password" />
-          <button class="primary wide" @click="unlockDevice">解锁旧版数据</button>
+          <input v-if="!managedUnlock" v-model="passphrase" type="password" placeholder="旧版设备口令" autocomplete="current-password" />
+          <button class="primary wide" @click="unlockDevice">{{ managedUnlock ? '打开本机数据' : '解锁旧版数据' }}</button>
         </template>
       </template>
       <p v-if="error" class="banner error" role="alert">{{ error }}</p>
@@ -515,7 +530,7 @@ onBeforeUnmount(() => { document.removeEventListener("visibilitychange", refresh
           <div v-if="!filteredMessages.length" class="empty small"><p>这里还没有消息</p></div>
           <article v-for="message in filteredMessages" :key="message.id" class="message-row" :class="{ mine: message.senderId === engine.session.publicIdentity.deviceId }">
             <div class="mini-avatar">{{ avatarFor(message.sender) }}</div><div class="message-stack"><small v-if="activeRoom.kind !== 'direct'">{{ message.sender }}</small><div class="bubble" :class="{ attachment: message.attachmentId }">
-              <span v-if="!message.attachmentId">{{ message.body }}</span><button v-else :disabled="!message.attachmentReady" @click="downloadFile(message.id)">{{ message.attachmentReady ? (message.kind === "voice" ? "▶ 语音消息" : "下载 " + message.attachmentName) : "正在接收…" }}</button>
+              <span v-if="!message.attachmentId">{{ message.body }}</span><button v-else :disabled="!message.attachmentReady" @click="downloadFile(message.id)">{{ message.attachmentReady ? (message.kind === "voice" ? "▶ 语音消息" : "下载 " + message.attachmentName) : `正在接收${engine.transferProgress(message.id) === null ? '…' : ` ${engine.transferProgress(message.id)}%`}` }}</button>
             </div><small class="message-state">{{ new Date(message.createdAt).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}) }}<template v-if="message.senderId === engine.session.publicIdentity.deviceId"> · {{ message.deliveryState === "已送达" || message.deliveryState === "已读" ? "已送达" : message.deliveryState === "等待发送" ? "等待连接" : message.deliveryState || "发送中" }}</template></small>
             <details v-if="!message.deleted" class="message-actions"><summary>操作</summary><div><button @click="replyTarget=message">回复</button><button v-if="!message.attachmentId" @click="copyMessage(message.body)">复制</button><button @click="reactMessage(message.id, '👍')">👍</button><button @click="deleteMessage(message.id)">删除</button><button v-if="message.senderId === engine.session.publicIdentity.deviceId" @click="revokeMessage(message.id)">撤回</button><button v-if="message.senderId === engine.session.publicIdentity.deviceId && message.deliveryState === '等待发送'" @click="retryMessage(message.id)">重试</button><button v-if="message.senderId === engine.session.publicIdentity.deviceId && message.deliveryState === '等待发送'" @click="cancelPending(message.id)">取消发送</button></div></details></div>
           </article>
@@ -537,7 +552,7 @@ onBeforeUnmount(() => { document.removeEventListener("visibilitychange", refresh
       <main v-if="tab === 'settings' && !chatOpen" class="page me-page">
         <section class="profile"><div class="avatar large">{{ avatar }}</div><div><h2>{{ engine.session.publicIdentity.name }}</h2><p>Aether 本地身份</p></div></section>
         <section class="settings-group"><details open><summary>我的连接二维码</summary><p>让好友在“通讯录 → 扫一扫”中扫描</p><p v-if="pairQrBusy">正在准备…</p><img v-if="pairQr" class="qr pair-qr" :src="pairQr" :data-code="pairCompactCode" alt="本机添加设备二维码" /><div class="button-row"><button @click="makePairQr">刷新二维码</button><button @click="startCamera">扫描好友应答</button></div></details></section>
-        <section class="settings-group"><details><summary>隐私与安全</summary><p>身份指纹用于在需要时人工核对好友身份。</p><p class="fingerprint">{{ myFingerprint }}</p><button @click="copyFingerprint">复制指纹</button><img v-if="identityQr" class="qr small-qr" :src="identityQr" alt="本机公开身份二维码" /><button @click="lockDevice">锁定本机</button></details><details><summary>数据备份与恢复</summary><p>浏览器可能清理本地数据，请定期导出备份。</p><button @click="exportBackup">导出设备密钥备份</button><label class="link-button">导入备份<input type="file" accept="application/json,.json" @change="importBackup" /></label></details><details><summary>通用设置</summary><RouterLink to="/network-test">高级设置与网络诊断</RouterLink></details><details><summary>关于 Aether</summary><p>Aether 2.0 · 纯前端端到端加密 P2P 聊天</p><p>无服务器架构无法保证所有网络都能直连。</p></details></section>
+        <section class="settings-group"><details><summary>隐私与安全</summary><p>身份指纹用于在需要时人工核对好友身份。</p><p class="fingerprint">{{ myFingerprint }}</p><button @click="copyFingerprint">复制指纹</button><img v-if="identityQr" class="qr small-qr" :src="identityQr" alt="本机公开身份二维码" /><button @click="lockDevice">锁定本机</button></details><details><summary>数据备份与恢复</summary><p>导出的加密备份包含设备身份、好友、会话、密文消息与本地附件。浏览器可能清理本地数据，请定期备份。</p><button @click="exportBackup">导出完整加密备份</button><label class="link-button">导入备份<input type="file" accept="application/json,.json" @change="importBackup" /></label></details><details><summary>通用设置</summary><button @click="ui.toggleTheme()">切换为{{ ui.isDark ? '浅色' : '深色' }}模式</button><RouterLink to="/network-test">高级设置与网络诊断</RouterLink></details><details><summary>关于 Aether</summary><p>Aether 2.0 · 纯前端端到端加密 P2P 聊天</p><p>无服务器架构无法保证所有网络都能直连。</p></details></section>
       </main>
 
       <nav v-if="!chatOpen" class="bottom-nav" aria-label="主导航"><button :class="{ active: tab==='messages' }" @click="tab='messages'"><span>◉</span>消息</button><button :class="{ active: tab==='contacts' }" @click="tab='contacts'"><span>♙</span>通讯录</button><button :class="{ active: tab==='settings' }" @click="tab='settings'"><span>●</span>我</button></nav>

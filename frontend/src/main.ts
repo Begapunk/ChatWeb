@@ -2,7 +2,6 @@ import { createApp } from "vue";
 import { createPinia } from "pinia";
 import App from "./App.vue";
 import { router } from "./router";
-import { clearLiveSession, hadLiveSession, matrixServiceStatus } from "./services/matrix";
 import "./styles/tokens.css";
 import "./styles/base.css";
 
@@ -13,9 +12,11 @@ import "./styles/base.css";
 // 加密会话里。这里用一次性导航守卫检测「曾建立过 live 会话但当前无连接」，
 // 清除非敏感标记、强制回到登录页并给出明确原因提示。
 let liveSessionChecked = false;
-router.beforeEach((to) => {
+router.beforeEach(async (to) => {
   if (liveSessionChecked) return true;
+  if (to.name === "p2p" || to.name === "network-test") return true;
   liveSessionChecked = true;
+  const { clearLiveSession, hadLiveSession, matrixServiceStatus } = await import("./services/matrix");
   if (hadLiveSession() && !matrixServiceStatus.connected) {
     clearLiveSession();
     if (to.name !== "login" && to.name !== "p2p" && to.name !== "network-test") {

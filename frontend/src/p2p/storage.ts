@@ -70,6 +70,16 @@ export interface AttachmentTransferRecord {
   updatedAt: number;
 }
 
+export interface PortableDataSnapshot {
+  format: 1;
+  rooms: RoomRecord[];
+  peers: PeerRecord[];
+  envelopes: StoredEnvelope[];
+  outbox: OutboxItem[];
+  attachments: Array<Omit<AttachmentRecord, "encryptedBytes"> & { encryptedBase64: string }>;
+  settings: Array<{ key: string; value: unknown }>;
+}
+
 interface AetherDatabase extends DBSchema {
   vault: { key: string; value: VaultRecord };
   rooms: { key: string; value: RoomRecord; indexes: { "by-updated": number } };
@@ -447,4 +457,52 @@ export async function saveSetting(key: string, value: unknown): Promise<void> {
 export async function getSetting<T>(key: string): Promise<T | undefined> {
   const record = await (await database()).get("settings", key);
   return record?.value as T | undefined;
+}
+
+function encodeBackupBytes(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer); let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  return btoa(binary);
+}
+
+function decodeBackupBytes(value: string): ArrayBuffer {
+  if (value.length > 3_000_000) throw new Error("备份附件编码过大");
+  const bytes = Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
+  return bytes.buffer as ArrayBuffer;
+}
+
+export async function exportPortableData(): Promise<PortableDataSnapshot> {
+  const db = await database();
+  return { format: 1, rooms: await db.getAll("rooms"), peers: await db.getAll("peers"), envelopes: await db.getAll("envelopes"),
+    outbox: await db.getAll("outbox"), attachments: (await db.getAll("attachments")).map(({ encryptedBytes, ...item }) => ({ ...item, encryptedBase64: encodeBackupBytes(encryptedBytes) })),
+    settings: (await db.getAll("settings")).filter((item) => item.key !== "local-device-secret") };
+}
+
+export async function importPortableData(input: unknown, myDeviceId: string): Promise<void> {
+  const data = input as PortableDataSnapshot;
+  if (data?.format !== 1 || !Array.isArray(data.rooms) || !Array.isArray(data.peers) || !Array.isArray(data.envelopes) ||
+      !Array.isArray(data.outbox) || !Array.isArray(data.attachments) || !Array.isArray(data.settings) ||
+      data.rooms.length > 100 || data.peers.length > 20 || data.envelopes.length > 100_000 || data.attachments.length > 10_000 || data.settings.length > 20_000) {
+    throw new Error("本地数据备份结构无效或数量超限");
+  }
+  const rooms = new Map(data.rooms.map((room) => [room.roomId, room]));
+  for (const room of data.rooms) {
+    if (!room.roomId || room.members.length < 1 || room.members.length > 4 || !room.members.some((member) => member.deviceId === myDeviceId) ||
+        !room.members.every(verifyPublicIdentity) || new Set(room.members.map((member) => member.deviceId)).size !== room.members.length) throw new Error("备份包含无效房间");
+  }
+  for (const peer of data.peers) if (peer.deviceId !== peer.identity?.deviceId || !verifyPublicIdentity(peer.identity)) throw new Error("备份包含无效好友身份");
+  for (const stored of data.envelopes) {
+    const room = rooms.get(stored.roomId); const sender = room?.members.find((member) => member.deviceId === stored.senderDeviceId);
+    if (!room || !sender || stored.messageId !== stored.envelope?.header?.messageId || !verifyEnvelope(stored.envelope, sender)) throw new Error("备份包含签名无效的消息");
+  }
+  const attachments = data.attachments.map(({ encryptedBase64, ...item }) => ({ ...item, encryptedBytes: decodeBackupBytes(encryptedBase64) }));
+  if (attachments.some((item) => item.encryptedBytes.byteLength > 2 * 1024 * 1024 + 128)) throw new Error("备份包含过大的附件");
+  const db = await database(); const tx = db.transaction(["rooms", "peers", "envelopes", "outbox", "attachments", "settings"], "readwrite");
+  for (const item of data.rooms) await tx.objectStore("rooms").put(item);
+  for (const item of data.peers) await tx.objectStore("peers").put(item);
+  for (const item of data.envelopes) await tx.objectStore("envelopes").put(item);
+  for (const item of data.outbox) await tx.objectStore("outbox").put(item);
+  for (const item of attachments) await tx.objectStore("attachments").put(item);
+  for (const item of data.settings) if (typeof item.key === "string" && item.key !== "local-device-secret") await tx.objectStore("settings").put(item);
+  await tx.done;
 }

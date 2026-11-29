@@ -2,14 +2,11 @@
 import { computed } from "vue";
 import { RouterView, useRoute, useRouter } from "vue-router";
 import { useUiStore } from "./stores/ui";
-import { useChatStore } from "./stores/chat";
 import UpdatePrompt from "./components/UpdatePrompt.vue";
-import DemoBadge from "./components/DemoBadge.vue";
 
 const route = useRoute();
 const router = useRouter();
 const ui = useUiStore();
-const chat = useChatStore();
 
 // 登录页与聊天页自带完整画面：不显示全局顶栏与底部导航。
 const hideChrome = computed<boolean>(() => route.name === "login" || route.name === "chat" || route.name === "p2p");
@@ -35,7 +32,6 @@ function goTab(name: "conversations" | "search" | "settings"): void {
       </div>
       <div class="topbar__actions">
         <span v-if="!isP2P && !ui.online" class="net" role="status">离线</span>
-        <DemoBadge v-if="!isP2P" />
         <RouterLink class="network-link" to="/network-test">网络诊断</RouterLink>
         <button
           class="theme-toggle"
@@ -66,7 +62,6 @@ function goTab(name: "conversations" | "search" | "settings"): void {
           <path d="M4 5.5h16v11H9l-5 3.5v-3.5H4z" />
         </svg>
         <span>会话</span>
-        <em v-if="chat.unreadTotal > 0" class="tabbar__badge">{{ chat.unreadTotal }}</em>
       </button>
       <button
         class="tabbar__item"

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from "vue";
 import { getActiveEngine } from "../p2p/active";
+import { saveSetting } from "../p2p/storage";
 
 interface Result { url: string; elapsedMs: number; host: number; srflx: number; ipv4: number; ipv6: number; error?: string }
 interface LivePeer { id: string; name: string; ice: string; channel: string; auth: string; localType: string; remoteType: string; protocol: string; rttMs: number | null; direct: boolean; lastConnectedAt: number | null; reconnectCount: number; lastFailure: string | null }
@@ -72,6 +73,8 @@ async function test(): Promise<void> {
       try { results.value.push(await probe(url)); }
       catch (reason) { results.value.push({ url, elapsedMs: 0, host: 0, srflx: 0, ipv4: 0, ipv6: 0, error: reason instanceof Error ? reason.message : String(reason) }); }
     }
+    const healthy = results.value.filter((item) => item.srflx > 0 && !item.error).sort((a, b) => a.elapsedMs - b.elapsedMs).map((item) => item.url);
+    if (healthy.length) await saveSetting("stun-last-success", healthy);
   } catch (reason) { error.value = reason instanceof Error ? reason.message : String(reason); }
   finally { running.value = false; }
 }
@@ -96,7 +99,7 @@ onBeforeUnmount(() => { active?.close(); window.clearInterval(liveTimer); });
     <div class="card"><h2>当前设备</h2><p>浏览器：{{ browser }}</p><p>WebRTC：{{ webrtcSupported ? '支持' : '不支持' }}</p></div>
     <div class="card"><h2>当前 P2P 连接</h2><p v-if="!livePeers.length" class="muted">当前没有已解锁并连接的设备；下面的 STUN 测试只检查本机候选。</p><article v-for="peer in livePeers" :key="peer.id"><strong>{{ peer.name }}</strong><p>ICE：{{ peer.ice }} · DataChannel：{{ peer.channel }} · 身份：{{ peer.auth }}</p><p>当前路径：{{ peer.direct ? `${peer.localType} ↔ ${peer.remoteType} · ${peer.protocol}` : '当前无已验证的直连路径' }} · RTT：{{ peer.rttMs === null ? '未知' : `${peer.rttMs} ms` }}</p><p>最近成功连接（历史）：{{ peer.lastConnectedAt ? new Date(peer.lastConnectedAt).toLocaleString() : '无记录' }} · 本次解锁后的重连次数：{{ peer.reconnectCount }}</p><p v-if="peer.lastFailure" class="muted">最近失败：{{ peer.lastFailure }}</p></article></div>
     <div class="card"><h2>网络标签（手动填写）</h2><label>运营商或网络<select v-model="carrier"><option>未填写</option><option>中国移动</option><option>中国电信</option><option>中国联通</option><option>中国广电</option><option>Wi-Fi</option><option>校园网</option><option>公司网络</option><option>其他网络</option></select></label><label>连接方式<select v-model="connection"><option>未知</option><option>Wi-Fi</option><option>4G</option><option>5G</option><option>VPN 开启</option><option>VPN 关闭</option></select></label><p class="muted">浏览器无法可靠识别运营商和 VPN 状态。</p></div>
-    <div class="card"><h2>STUN 节点</h2><textarea v-model="stunText" rows="3" aria-label="STUN 地址，每行一个"></textarea><p class="muted">默认地址仅供尝试，未验证在中国大陆各运营商的可靠性。不会使用 TURN。</p><button :disabled="running" @click="test">{{ running ? '检测中…' : '开始检测' }}</button><button @click="exportReport">导出本地报告</button><p v-if="error" role="alert">{{ error }}</p><article v-for="item in results" :key="item.url"><strong>{{ item.url }}</strong><p>耗时 {{ item.elapsedMs }} ms · host {{ item.host }} · srflx {{ item.srflx }} · IPv4 {{ item.ipv4 }} · IPv6 {{ item.ipv6 }}</p><p v-if="item.error" class="muted">{{ item.error }}</p></article></div>
+    <div class="card"><h2>STUN 节点</h2><textarea v-model="stunText" rows="3" aria-label="STUN 地址，每行一个"></textarea><p class="muted">默认使用 Google 公开 STUN 服务，仅供连接尝试，未验证在中国大陆各运营商的可靠性。不会使用 TURN。检测成功的节点顺序会保存在本机。</p><button :disabled="running" @click="test">{{ running ? '检测中…' : '开始检测' }}</button><button @click="exportReport">导出本地报告</button><p v-if="error" role="alert">{{ error }}</p><article v-for="item in results" :key="item.url"><strong>{{ item.url }}</strong><p>耗时 {{ item.elapsedMs }} ms · host {{ item.host }} · srflx {{ item.srflx }} · IPv4 {{ item.ipv4 }} · IPv6 {{ item.ipv6 }}</p><p v-if="item.error" class="muted">{{ item.error }}</p></article></div>
     <p class="muted">实际候选路径、RTT 和连接质量需要与另一台真实设备建立连接后才能测量。CGNAT、对称 NAT 或 UDP 受限网络可能无法使用无中继 P2P。</p>
   </section>
 </template>
