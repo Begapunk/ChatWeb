@@ -2,7 +2,13 @@ import { decryptAttachment, decryptMessage, encryptAttachment, encryptMessage, n
 import { decodeSignal } from "./signal";
 import { decodeIdentityCode, identityFingerprint, newAuthNonce, sessionSas } from "./identity";
 import { ManualPeerLink, type PeerConnectionStatus } from "./transport";
-import { ackRead, ackReplica, cancelOutbox, createRoom, deleteLocalMessage, deleteLocalRoomHistory, getAttachment, getEnvelope, getPeer, getRoom, isLocallyDeleted, listOutbox, listPeers, listRoomEnvelopes, listRooms, markPeerSeen, markRoomRead, revokePeerTrust, saveAttachment, savePeer, saveRoom, saveVault, setOutboxRetry, storeIncoming, storeOutgoing, verifyPeer, type RoomRecord, type StoredEnvelope } from "./storage";
+import { ackRead, ackReplica, beginAttachmentTransfer, cancelOutbox, createRoom, deleteAttachmentTransfer, deleteLocalMessage, deleteLocalRoomHistory, getAttachment, getEnvelope, getPeer, getRoom, isLocallyDeleted, listOutbox, listPeers, listRoomEnvelopes, listRooms, markPeerSeen, markRoomRead, revokePeerTrust, saveAttachment, saveAttachmentTransferPart, savePeer, saveRoom, saveVault, setOutboxRetry, setRoomPinned, storeIncoming, storeOutgoing, verifyPeer, type RoomRecord, type StoredEnvelope } from "./storage";
+
+type RelayPayload =
+  | { type: "envelope"; envelope: SignedEnvelope; ttl: number }
+  | { type: "ack"; messageId: string; deviceId: string; signature: string; ttl: number }
+  | { type: "read"; messageId: string; deviceId: string; signature: string; ttl: number }
+  | { type: "restart-signal"; code: string };
 
 type Frame =
   | { type: "auth-hello"; transcriptId: string; nonce: string; fromDeviceId: string; toDeviceId: string; signature: string }
@@ -21,7 +27,9 @@ type Frame =
   | { type: "attachment-ready"; messageId: string }
   | { type: "attachment-request"; messageId: string }
   | { type: "attachment-meta"; messageId: string; attachmentId: string; sha256: string; total: number; chunks: number }
-  | { type: "attachment-chunk"; attachmentId: string; index: number; data: string };
+  | { type: "attachment-chunk"; attachmentId: string; index: number; data: string }
+  | { type: "route"; deviceId: string; reachable: string[]; createdAt: number; signature: string }
+  | { type: "relay"; targetDeviceId: string; originDeviceId: string; hops: number; path: string[]; payload: RelayPayload };
 
 export interface VisibleMessage {
   id: string;
@@ -78,6 +86,9 @@ export class P2PEngine {
   private scannedOfferers = new Set<string>();
   private calls = new Map<string, CallState>();
   private linkHistory = new Map<string, LinkHistory>();
+  private routeTable = new Map<string, Set<string>>();
+  private recoveryAttempts = new Map<string, number>();
+  private recoveryTimers = new Map<string, number>();
   private retryTimer: number;
   private readonly resumeCheck = () => {
     if (document.visibilityState === "visible") {
@@ -156,6 +167,7 @@ export class P2PEngine {
     }
     if (status === "connected" && link.remoteIdentity) {
       const id = link.remoteIdentity.deviceId;
+      this.recoveryAttempts.delete(id); window.clearTimeout(this.recoveryTimers.get(id)); this.recoveryTimers.delete(id);
       await savePeer(link.remoteIdentity);
       const previous = this.links.get(id);
       if (previous && previous !== link) previous.close();
@@ -166,13 +178,60 @@ export class P2PEngine {
       this.authStates.delete(link.remoteIdentity.deviceId);
       this.calls.delete(link.remoteIdentity.deviceId);
       link.endCall();
+      this.scheduleRecovery(link.remoteIdentity.deviceId);
     }
     this.onChange();
+  }
+
+  private scheduleRecovery(deviceId: string): void {
+    // Deterministic polite side avoids simultaneous restart offers (glare).
+    if (this.session.publicIdentity.deviceId.localeCompare(deviceId) > 0) return;
+    if (this.recoveryTimers.has(deviceId)) return;
+    const attempts = this.recoveryAttempts.get(deviceId) ?? 0;
+    if (attempts >= 4) return;
+    const delay = Math.min(30_000, 1500 * 2 ** attempts) + Math.floor(Math.random() * 500);
+    this.recoveryTimers.set(deviceId, window.setTimeout(() => {
+      this.recoveryTimers.delete(deviceId); this.recoveryAttempts.set(deviceId, attempts + 1);
+      void this.recoverPeer(deviceId).catch(() => this.scheduleRecovery(deviceId));
+    }, delay));
+  }
+
+  private async recoverPeer(deviceId: string): Promise<void> {
+    if (![...this.routeTable.values()].some((targets) => targets.has(deviceId))) throw new Error("没有可用于自动恢复的好友路径");
+    const code = await this.restartOffer(deviceId);
+    if (!(await this.sendToDevice(deviceId, { type: "restart-signal", code }))) throw new Error("恢复信令暂时不可达");
+  }
+
+  private async announceRoutes(): Promise<void> {
+    const reachable = [...this.links.entries()].filter(([id, item]) => item.ready && this.authStates.get(id)?.trusted).map(([id]) => id).slice(0, 3);
+    await Promise.all([...this.links.entries()].map(async ([id, item]) => {
+      if (!item.ready || !this.authStates.get(id)?.trusted) return;
+      const payload = { deviceId: this.session.publicIdentity.deviceId, reachable: reachable.filter((target) => target !== id), createdAt: Date.now() };
+      await item.send({ type: "route", ...payload, signature: signData(this.session, "route", payload) } satisfies Frame);
+    }));
+  }
+
+  private async sendToDevice(deviceId: string, payload: RelayPayload): Promise<boolean> {
+    const direct = this.links.get(deviceId);
+    if (direct?.ready && this.authStates.get(deviceId)?.trusted) { await direct.send(payload); return true; }
+    for (const [neighborId, targets] of this.routeTable) {
+      if (!targets.has(deviceId) || neighborId === deviceId) continue;
+      const link = this.links.get(neighborId);
+      if (!link?.ready || !this.authStates.get(neighborId)?.trusted) continue;
+      await link.send({ type: "relay", targetDeviceId: deviceId, originDeviceId: this.session.publicIdentity.deviceId,
+        hops: 2, path: [this.session.publicIdentity.deviceId], payload } satisfies Frame);
+      return true;
+    }
+    return false;
   }
 
   authFor(deviceId: string): AuthState | undefined { return this.authStates.get(deviceId); }
   historyFor(deviceId: string): LinkHistory | undefined { return this.linkHistory.get(deviceId); }
   callFor(deviceId: string): CallState | undefined { return this.calls.get(deviceId); }
+  transferProgress(messageId: string): number | null {
+    const transfer = [...this.incomingAttachments.values()].find((item) => item.messageId === messageId);
+    return transfer ? Math.round(transfer.parts.size / transfer.chunks * 100) : null;
+  }
 
   private async directRoomFor(deviceId: string, roomId: string): Promise<RoomRecord> {
     const room = await getRoom(roomId);
@@ -255,6 +314,7 @@ export class P2PEngine {
     this.onChange();
     if (state.trusted) {
       await this.syncWith(link);
+      await this.announceRoutes();
       if (this.scannedOfferers.delete(from.deviceId)) await this.createDirect(from.deviceId);
     }
   }
@@ -362,6 +422,7 @@ export class P2PEngine {
     await verifyPeer(deviceId);
     state.trusted = true;
     await this.syncWith(link);
+    await this.announceRoutes();
     this.onChange();
   }
 
@@ -586,8 +647,14 @@ export class P2PEngine {
   }
 
   async rooms(): Promise<RoomRecord[]> { return listRooms(); }
+  async pinRoom(roomId: string, pinned: boolean): Promise<void> { await setRoomPinned(roomId, pinned); this.onChange(); }
 
   private async broadcast(room: RoomRecord, frame: Frame, except?: string): Promise<void> {
+    if (room.kind === "direct" && (frame.type === "envelope" || frame.type === "ack" || frame.type === "read")) {
+      await Promise.all(room.members.filter((member) => member.deviceId !== this.session.publicIdentity.deviceId && member.deviceId !== except)
+        .map((member) => this.sendToDevice(member.deviceId, frame)));
+      return;
+    }
     await Promise.all(room.members.filter((member) => member.deviceId !== except).map(async (member) => {
       const link = this.links.get(member.deviceId);
       if (link?.ready && this.authStates.get(member.deviceId)?.trusted && (await getPeer(member.deviceId))?.verifiedAt) {
@@ -640,6 +707,16 @@ export class P2PEngine {
     }
     const peer = await getPeer(from.deviceId);
     if (!peer?.verifiedAt || peer.revokedAt || !this.authStates.get(from.deviceId)?.trusted) throw new Error("未完成本次身份认证的设备不能收发房间数据");
+    if (raw.type === "route") {
+      const frame = raw as unknown as Extract<Frame, { type: "route" }>;
+      const payload = { deviceId: frame.deviceId, reachable: frame.reachable, createdAt: frame.createdAt };
+      if (frame.deviceId !== from.deviceId || !Array.isArray(frame.reachable) || frame.reachable.length > 3 ||
+          frame.reachable.some((id) => typeof id !== "string" || id === this.session.publicIdentity.deviceId) ||
+          !Number.isSafeInteger(frame.createdAt) || Math.abs(Date.now() - frame.createdAt) > 120_000 ||
+          !verifyData(from, "route", payload, frame.signature)) throw new Error("好友路由信息验证失败");
+      this.routeTable.set(from.deviceId, new Set(frame.reachable)); this.onChange(); return;
+    }
+    if (raw.type === "relay") { await this.receiveRelay(raw as unknown as Extract<Frame, { type: "relay" }>, from); return; }
     if (raw.type === "call-offer") {
       const frame = raw as unknown as Extract<Frame, { type: "call-offer" }>;
       await this.directRoomFor(from.deviceId, frame.roomId);
@@ -735,7 +812,10 @@ export class P2PEngine {
       const record = await getEnvelope(frame.messageId);
       const room = record && await getRoom(record.roomId);
       const holder = room?.members.find((member) => member.deviceId === frame.deviceId);
-      if (!record || !room || !holder || !room.members.some((member) => member.deviceId === from.deviceId) ||
+      if (!record || !room) throw new Error("回执引用未知消息");
+      // Membership can rotate while an already sent acknowledgement is in flight.
+      if (!holder || !room.members.some((member) => member.deviceId === from.deviceId)) return;
+      if (
           !verifyData(holder, "ack", { messageId: frame.messageId, deviceId: frame.deviceId }, frame.signature)) throw new Error("副本确认签名无效");
       if (!record.ackedBy.includes(frame.deviceId) && frame.deviceId !== record.senderDeviceId) {
         await ackReplica(frame.messageId, frame.deviceId);
@@ -762,7 +842,8 @@ export class P2PEngine {
       const record = await getEnvelope(raw.messageId);
       const room = record && await getRoom(record.roomId);
       const sender = room?.members.find((member) => member.deviceId === record?.senderDeviceId);
-      if (!record || !room || !sender || !room.members.some((member) => member.deviceId === from.deviceId)) throw new Error("附件请求房间无效");
+      if (!record || !room || !sender) throw new Error("附件请求引用未知消息");
+      if (!room.members.some((member) => member.deviceId === from.deviceId)) return;
       const plain = decryptMessage(this.session, record.envelope, sender);
       if (!plain.attachmentId || !plain.attachmentSha256) throw new Error("消息没有附件");
       if (raw.type === "attachment-ready") {
@@ -792,9 +873,15 @@ export class P2PEngine {
       if (!plain.attachmentId || frame.attachmentId !== plain.attachmentId || frame.sha256 !== plain.attachmentSha256 ||
           !Number.isSafeInteger(frame.total) || frame.total < 40 || frame.total > 2 * 1024 * 1024 + 40 ||
           frame.chunks !== Math.ceil(frame.total / (12 * 1024))) throw new Error("附件元数据与签名消息不符");
-      if (!(await getAttachment(frame.attachmentId))) this.incomingAttachments.set(frame.attachmentId, {
-        messageId: record.messageId, roomId: room.roomId, sha256: frame.sha256, total: frame.total, chunks: frame.chunks, parts: new Map(),
-      });
+      if (!(await getAttachment(frame.attachmentId))) {
+        const persisted = await beginAttachmentTransfer({ attachmentId: frame.attachmentId, messageId: record.messageId, roomId: room.roomId,
+          sha256: frame.sha256, total: frame.total, chunks: frame.chunks });
+        const parts = new Map<number, Uint8Array>();
+        persisted.parts.forEach((part, index) => { if (part) parts.set(index, new Uint8Array(part)); });
+        this.incomingAttachments.set(frame.attachmentId, {
+          messageId: record.messageId, roomId: room.roomId, sha256: frame.sha256, total: frame.total, chunks: frame.chunks, parts,
+        });
+      }
       return;
     }
     if (raw.type === "attachment-chunk") {
@@ -809,8 +896,9 @@ export class P2PEngine {
       const previous = transfer.parts.get(frame.index);
       if (previous && base64(previous) !== frame.data) throw new Error("重复附件分片内容冲突");
       transfer.parts.set(frame.index, bytes);
+      await saveAttachmentTransferPart(frame.attachmentId, frame.index, bytes);
+      this.onChange();
       if (transfer.parts.size === transfer.chunks) {
-        this.incomingAttachments.delete(frame.attachmentId);
         const encrypted = new Uint8Array(transfer.total);
         let offset = 0;
         for (let index = 0; index < transfer.chunks; index++) { const part = transfer.parts.get(index)!; encrypted.set(part, offset); offset += part.length; }
@@ -820,6 +908,8 @@ export class P2PEngine {
         await decryptAttachment(this.session, transfer.roomId, record.envelope.header.epoch, frame.attachmentId, encrypted, transfer.sha256);
         await saveAttachment({ attachmentId: frame.attachmentId, roomId: transfer.roomId, messageId: transfer.messageId,
           encryptedBytes: encrypted.buffer as ArrayBuffer, sha256: transfer.sha256, totalBytes: transfer.total, storedAt: Date.now() });
+        this.incomingAttachments.delete(frame.attachmentId);
+        await deleteAttachmentTransfer(frame.attachmentId);
         this.onChange();
         await this.broadcast(room, { type: "attachment-ready", messageId: transfer.messageId }, from.deviceId);
       }
@@ -843,12 +933,59 @@ export class P2PEngine {
     throw new Error("无效的 P2P 数据帧");
   }
 
+  private async receiveRelay(frame: Extract<Frame, { type: "relay" }>, from: PublicIdentity): Promise<void> {
+    if (!Number.isSafeInteger(frame.hops) || frame.hops < 0 || frame.hops > 2 || !Array.isArray(frame.path) || frame.path.length > 3 ||
+        frame.path.includes(this.session.publicIdentity.deviceId) || frame.path.at(-1) !== from.deviceId || typeof frame.originDeviceId !== "string") {
+      throw new Error("好友转发路径无效");
+    }
+    if (frame.targetDeviceId !== this.session.publicIdentity.deviceId) {
+      if (frame.hops === 0) return;
+      const target = this.links.get(frame.targetDeviceId);
+      if (!target?.ready || !this.authStates.get(frame.targetDeviceId)?.trusted) return;
+      await target.send({ ...frame, hops: frame.hops - 1, path: [...frame.path, this.session.publicIdentity.deviceId] } satisfies Frame);
+      return;
+    }
+    const origin = await getPeer(frame.originDeviceId);
+    if (!origin?.verifiedAt || origin.revokedAt) throw new Error("转发消息来源不是可信好友");
+    const payload = frame.payload;
+    if (payload.type === "restart-signal") {
+      const signal = await decodeSignal(payload.code);
+      if (signal.from.deviceId !== frame.originDeviceId || signal.toDeviceId !== this.session.publicIdentity.deviceId) throw new Error("恢复连接信令身份不匹配");
+      if (signal.kind === "offer") {
+        const answer = await this.answer(payload.code);
+        if (!(await this.sendToDevice(frame.originDeviceId, { type: "restart-signal", code: answer }))) throw new Error("无法返回恢复连接应答");
+      } else await this.finish(payload.code);
+      return;
+    }
+    if (payload.type === "envelope") {
+      const room = await getRoom(payload.envelope?.header?.roomId);
+      if (!room || room.kind !== "direct" || !room.members.some((member) => member.deviceId === frame.originDeviceId) ||
+          payload.envelope.header.senderDeviceId !== frame.originDeviceId) throw new Error("私聊转发目标或发送者无效");
+      if (await isLocallyDeleted(payload.envelope.header.messageId)) return;
+      const added = await storeIncoming(payload.envelope);
+      await this.sendToDevice(frame.originDeviceId, this.ackFrame(payload.envelope.header.messageId));
+      if (added) { this.lamport = Math.max(this.lamport, payload.envelope.header.lamportTimestamp) + 1; this.onChange(); }
+      return;
+    }
+    const record = await getEnvelope(payload.messageId);
+    const room = record && await getRoom(record.roomId);
+    const signer = room?.members.find((member) => member.deviceId === payload.deviceId);
+    if (!record || room?.kind !== "direct" || !signer || payload.deviceId !== frame.originDeviceId) throw new Error("私聊转发回执无效");
+    if (payload.type === "ack" && verifyData(signer, "ack", { messageId: payload.messageId, deviceId: payload.deviceId }, payload.signature)) await ackReplica(payload.messageId, payload.deviceId);
+    else if (payload.type === "read" && verifyData(signer, "read", { messageId: payload.messageId, deviceId: payload.deviceId }, payload.signature)) await ackRead(payload.messageId, payload.deviceId);
+    else throw new Error("私聊转发回执签名无效");
+    this.onChange();
+  }
+
   close(): void {
     window.clearInterval(this.retryTimer);
     window.removeEventListener("online", this.resumeCheck);
     window.removeEventListener("pageshow", this.resumeCheck);
     document.removeEventListener("visibilitychange", this.resumeCheck);
     this.calls.clear();
+    this.routeTable.clear();
+    for (const timer of this.recoveryTimers.values()) window.clearTimeout(timer);
+    this.recoveryTimers.clear(); this.recoveryAttempts.clear();
     for (const link of this.links.values()) link.close();
     for (const link of this.pending) link.close();
     this.links.clear(); this.pending.clear(); this.session.lock();

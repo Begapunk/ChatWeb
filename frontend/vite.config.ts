@@ -42,6 +42,7 @@ export default defineConfig({
         // demo 用户无需下载，live 用户首次连接时按需 fetch；也避免
         // 离线时误以为能收发消息（SW 从不缓存任何 API 响应）。
         globPatterns: ["**/*.{js,css,html,svg,woff2}"],
+        globIgnores: ["**/matrix-*.js"],
         navigateFallback: `${base}index.html`,
         // 安全红线：Matrix / 邀请服务 API 绝不进入 Service Worker 导航回退或缓存，
         // 防止密文响应、注册令牌等被缓存到离线存储。

@@ -2,7 +2,7 @@ import { openDB, type DBSchema, type IDBPDatabase } from "idb";
 import { verifyEnvelope, verifyPublicIdentity, type PublicIdentity, type SignedEnvelope, type VaultRecord } from "./crypto";
 
 const DATABASE_NAME = "aether-p2p-v1";
-const DATABASE_VERSION = 1;
+const DATABASE_VERSION = 2;
 
 export interface RoomRecord {
   roomId: string;
@@ -15,6 +15,8 @@ export interface RoomRecord {
   lastReadLamport: number;
   removedAt?: number;
   kind?: "group" | "direct";
+  pinnedAt?: number | null;
+  draft?: string;
 }
 
 export interface PeerRecord {
@@ -57,6 +59,27 @@ export interface AttachmentRecord {
   storedAt: number;
 }
 
+export interface AttachmentTransferRecord {
+  attachmentId: string;
+  messageId: string;
+  roomId: string;
+  sha256: string;
+  total: number;
+  chunks: number;
+  parts: Array<ArrayBuffer | null>;
+  updatedAt: number;
+}
+
+export interface PortableDataSnapshot {
+  format: 1;
+  rooms: RoomRecord[];
+  peers: PeerRecord[];
+  envelopes: StoredEnvelope[];
+  outbox: OutboxItem[];
+  attachments: Array<Omit<AttachmentRecord, "encryptedBytes"> & { encryptedBase64: string }>;
+  settings: Array<{ key: string; value: unknown }>;
+}
+
 interface AetherDatabase extends DBSchema {
   vault: { key: string; value: VaultRecord };
   rooms: { key: string; value: RoomRecord; indexes: { "by-updated": number } };
@@ -71,6 +94,7 @@ interface AetherDatabase extends DBSchema {
   };
   outbox: { key: string; value: OutboxItem; indexes: { "by-next-attempt": number } };
   attachments: { key: string; value: AttachmentRecord };
+  attachmentTransfers: { key: string; value: AttachmentTransferRecord };
   settings: { key: string; value: { key: string; value: unknown } };
 }
 
@@ -79,16 +103,19 @@ let databasePromise: Promise<IDBPDatabase<AetherDatabase>> | null = null;
 export function database(): Promise<IDBPDatabase<AetherDatabase>> {
   if (!databasePromise) {
     databasePromise = openDB<AetherDatabase>(DATABASE_NAME, DATABASE_VERSION, {
-      upgrade(db) {
-        db.createObjectStore("vault");
-        db.createObjectStore("rooms", { keyPath: "roomId" }).createIndex("by-updated", "updatedAt");
-        db.createObjectStore("peers", { keyPath: "deviceId" });
-        const envelopes = db.createObjectStore("envelopes", { keyPath: "messageId" });
-        envelopes.createIndex("by-room-lamport", ["roomId", "lamportTimestamp"]);
-        envelopes.createIndex("by-sender-sequence", ["senderDeviceId", "senderSequence"], { unique: true });
-        db.createObjectStore("outbox", { keyPath: "messageId" }).createIndex("by-next-attempt", "nextAttemptAt");
-        db.createObjectStore("attachments", { keyPath: "attachmentId" });
-        db.createObjectStore("settings", { keyPath: "key" });
+      upgrade(db, oldVersion) {
+        if (oldVersion < 1) {
+          db.createObjectStore("vault");
+          db.createObjectStore("rooms", { keyPath: "roomId" }).createIndex("by-updated", "updatedAt");
+          db.createObjectStore("peers", { keyPath: "deviceId" });
+          const envelopes = db.createObjectStore("envelopes", { keyPath: "messageId" });
+          envelopes.createIndex("by-room-lamport", ["roomId", "lamportTimestamp"]);
+          envelopes.createIndex("by-sender-sequence", ["senderDeviceId", "senderSequence"], { unique: true });
+          db.createObjectStore("outbox", { keyPath: "messageId" }).createIndex("by-next-attempt", "nextAttemptAt");
+          db.createObjectStore("attachments", { keyPath: "attachmentId" });
+          db.createObjectStore("settings", { keyPath: "key" });
+        }
+        if (oldVersion < 2) db.createObjectStore("attachmentTransfers", { keyPath: "attachmentId" });
       },
       blocked() {
         throw new Error("另一个 Aether 标签页仍在使用旧数据库，请关闭后重试");
@@ -191,7 +218,7 @@ export async function saveRoom(record: RoomRecord, myDeviceId: string): Promise<
 
 export async function listRooms(): Promise<RoomRecord[]> {
   const rooms = await (await database()).getAllFromIndex("rooms", "by-updated");
-  return rooms.reverse();
+  return rooms.sort((a, b) => (b.pinnedAt ?? 0) - (a.pinnedAt ?? 0) || b.updatedAt - a.updatedAt);
 }
 
 export async function setRoomRead(roomId: string, lamport: number): Promise<void> {
@@ -200,6 +227,20 @@ export async function setRoomRead(roomId: string, lamport: number): Promise<void
   if (!room) throw new Error("未知房间");
   room.lastReadLamport = Math.max(room.lastReadLamport, lamport);
   await db.put("rooms", room);
+}
+
+export async function setRoomPinned(roomId: string, pinned: boolean): Promise<void> {
+  const db = await database();
+  const room = await db.get("rooms", roomId);
+  if (!room) throw new Error("会话不存在");
+  await db.put("rooms", { ...room, pinnedAt: pinned ? Date.now() : null });
+}
+
+export async function saveRoomDraft(roomId: string, draft: string): Promise<void> {
+  const db = await database();
+  const room = await db.get("rooms", roomId);
+  if (!room) return;
+  await db.put("rooms", { ...room, draft: draft.slice(0, 10_000) });
 }
 
 function validateEnvelopeForRoom(envelope: SignedEnvelope, room: RoomRecord): void {
@@ -384,6 +425,31 @@ export async function getAttachment(attachmentId: string): Promise<AttachmentRec
   return (await database()).get("attachments", attachmentId);
 }
 
+export async function beginAttachmentTransfer(record: Omit<AttachmentTransferRecord, "parts" | "updatedAt">): Promise<AttachmentTransferRecord> {
+  const db = await database();
+  const existing = await db.get("attachmentTransfers", record.attachmentId);
+  if (existing) {
+    if (existing.messageId !== record.messageId || existing.sha256 !== record.sha256 || existing.total !== record.total || existing.chunks !== record.chunks) {
+      throw new Error("附件恢复信息与新传输冲突");
+    }
+    return existing;
+  }
+  const next: AttachmentTransferRecord = { ...record, parts: Array.from({ length: record.chunks }, () => null), updatedAt: Date.now() };
+  await db.put("attachmentTransfers", next); return next;
+}
+
+export async function saveAttachmentTransferPart(attachmentId: string, index: number, bytes: Uint8Array): Promise<AttachmentTransferRecord> {
+  const db = await database(); const record = await db.get("attachmentTransfers", attachmentId);
+  if (!record || index < 0 || index >= record.chunks) throw new Error("附件传输分片索引无效");
+  const existing = record.parts[index];
+  if (existing && !bytes.every((value, offset) => new Uint8Array(existing)[offset] === value)) throw new Error("重复附件分片内容冲突");
+  record.parts[index] = bytes.slice().buffer as ArrayBuffer; record.updatedAt = Date.now(); await db.put("attachmentTransfers", record); return record;
+}
+
+export async function deleteAttachmentTransfer(attachmentId: string): Promise<void> {
+  await (await database()).delete("attachmentTransfers", attachmentId);
+}
+
 export async function saveSetting(key: string, value: unknown): Promise<void> {
   await (await database()).put("settings", { key, value });
 }
@@ -391,4 +457,52 @@ export async function saveSetting(key: string, value: unknown): Promise<void> {
 export async function getSetting<T>(key: string): Promise<T | undefined> {
   const record = await (await database()).get("settings", key);
   return record?.value as T | undefined;
+}
+
+function encodeBackupBytes(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer); let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  return btoa(binary);
+}
+
+function decodeBackupBytes(value: string): ArrayBuffer {
+  if (value.length > 3_000_000) throw new Error("备份附件编码过大");
+  const bytes = Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
+  return bytes.buffer as ArrayBuffer;
+}
+
+export async function exportPortableData(): Promise<PortableDataSnapshot> {
+  const db = await database();
+  return { format: 1, rooms: await db.getAll("rooms"), peers: await db.getAll("peers"), envelopes: await db.getAll("envelopes"),
+    outbox: await db.getAll("outbox"), attachments: (await db.getAll("attachments")).map(({ encryptedBytes, ...item }) => ({ ...item, encryptedBase64: encodeBackupBytes(encryptedBytes) })),
+    settings: (await db.getAll("settings")).filter((item) => item.key !== "local-device-secret") };
+}
+
+export async function importPortableData(input: unknown, myDeviceId: string): Promise<void> {
+  const data = input as PortableDataSnapshot;
+  if (data?.format !== 1 || !Array.isArray(data.rooms) || !Array.isArray(data.peers) || !Array.isArray(data.envelopes) ||
+      !Array.isArray(data.outbox) || !Array.isArray(data.attachments) || !Array.isArray(data.settings) ||
+      data.rooms.length > 100 || data.peers.length > 20 || data.envelopes.length > 100_000 || data.attachments.length > 10_000 || data.settings.length > 20_000) {
+    throw new Error("本地数据备份结构无效或数量超限");
+  }
+  const rooms = new Map(data.rooms.map((room) => [room.roomId, room]));
+  for (const room of data.rooms) {
+    if (!room.roomId || room.members.length < 1 || room.members.length > 4 || !room.members.some((member) => member.deviceId === myDeviceId) ||
+        !room.members.every(verifyPublicIdentity) || new Set(room.members.map((member) => member.deviceId)).size !== room.members.length) throw new Error("备份包含无效房间");
+  }
+  for (const peer of data.peers) if (peer.deviceId !== peer.identity?.deviceId || !verifyPublicIdentity(peer.identity)) throw new Error("备份包含无效好友身份");
+  for (const stored of data.envelopes) {
+    const room = rooms.get(stored.roomId); const sender = room?.members.find((member) => member.deviceId === stored.senderDeviceId);
+    if (!room || !sender || stored.messageId !== stored.envelope?.header?.messageId || !verifyEnvelope(stored.envelope, sender)) throw new Error("备份包含签名无效的消息");
+  }
+  const attachments = data.attachments.map(({ encryptedBase64, ...item }) => ({ ...item, encryptedBytes: decodeBackupBytes(encryptedBase64) }));
+  if (attachments.some((item) => item.encryptedBytes.byteLength > 2 * 1024 * 1024 + 128)) throw new Error("备份包含过大的附件");
+  const db = await database(); const tx = db.transaction(["rooms", "peers", "envelopes", "outbox", "attachments", "settings"], "readwrite");
+  for (const item of data.rooms) await tx.objectStore("rooms").put(item);
+  for (const item of data.peers) await tx.objectStore("peers").put(item);
+  for (const item of data.envelopes) await tx.objectStore("envelopes").put(item);
+  for (const item of data.outbox) await tx.objectStore("outbox").put(item);
+  for (const item of attachments) await tx.objectStore("attachments").put(item);
+  for (const item of data.settings) if (typeof item.key === "string" && item.key !== "local-device-secret") await tx.objectStore("settings").put(item);
+  await tx.done;
 }

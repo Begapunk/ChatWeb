@@ -1,7 +1,7 @@
 {
   "name": "aether-frontend",
   "private": true,
-  "version": "0.6.1",
+  "version": "2.0.0-beta.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -13,6 +13,8 @@
     "test:connectivity": "node --test worker/index.test.mjs",
     "smoke": "node e2e/demo-smoke.mjs",
     "smoke:connectivity": "node e2e/connectivity-smoke.mjs",
+    "test:v2:browser": "node e2e/p2p-qr.mjs && node e2e/p2p-identity.mjs && node e2e/p2p-relay.mjs && node e2e/p2p-mesh-v2.mjs",
+    "test:v2:pwa": "node e2e/pwa-offline-v2.mjs",
     "start:local": "node ../scripts/start-local.mjs",
     "prepare:wasm": "node scripts/prepare-wasm.mjs",
     "postinstall": "node scripts/prepare-wasm.mjs",

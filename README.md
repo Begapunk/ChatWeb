@@ -1,5 +1,7 @@
 # Aether
 
+> Aether 2.0 产品重构正在 `feat/aether-v2-product-rebuild` 分支开发。当前版本为 `2.0.0-beta.1`，已完成新的移动端信息架构、简化初始化、二维码/连接码配对、Transport 边界、DataChannel 心跳、草稿与置顶，以及受限的好友密文路由。架构、限制和操作分别见 [Aether 2.0 架构](docs/AETHER-2.0-ARCHITECTURE.md)、[用户说明](docs/AETHER-2.0-USER-GUIDE.md)和[真实设备清单](docs/AETHER-2.0-REAL-DEVICE-CHECKLIST.md)。该分支尚未发布为正式生产版本。
+
 私人通讯 PWA 项目。`feat/aether-serverless-p2p` 分支的默认首页使用 WebRTC 直接连接，保留 GitHub Pages 静态托管与原 Matrix、Cloudflare 历史代码。**本轮升级已于 2026-11-28 发布到 [GitHub Pages](https://begapunk.github.io/ChatWeb/)，仍属待真实设备验收的测试版本**；当前实现、操作说明、测试证据和未完成项见 [2026-11-27 P2P 升级记录](docs/P2P-UPGRADE-2026-11-27.md)。旧版 [P2P 开发状态](docs/P2P-DEVELOPMENT.md) 是此前快照。
 
 新的扫码添加设备流程见 [2026-11-28 扫码说明](docs/QR-PAIRING-2026-11-28.md)：一方展示添加设备码，另一方扫描并展示应答码，再由前者扫描一次。纯静态托管无法仅凭单向扫描长期身份二维码完成 WebRTC 双向连接。
